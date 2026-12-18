@@ -47,6 +47,14 @@ const FALLBACK =
 const AI_TIMEOUT_MS = 8000; /* per model */
 const AI_TOTAL_MS = 26000; /* whole chain, inside maxDuration 30 */
 const MAX_ANSWER_CHARS = 1500;
+const MAX_AUDIO_BYTES = 2 * 1024 * 1024; /* ~2MB decoded audio cap */
+const MAX_AUDIO_BASE64_CHARS = Math.ceil(MAX_AUDIO_BYTES / 3) * 4;
+const ALLOWED_AUDIO_MIME = new Set([
+  'audio/webm', 'audio/mp4', 'audio/x-m4a', 'audio/m4a', 'audio/ogg',
+  'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/aac',
+  'audio/flac', 'audio/aiff', 'audio/x-aiff',
+]);
+const TRANSCRIBE_FALLBACK = 'AI is resting — type your answer instead.';
 const MAX_PROMPT_CHARS = 500;
 const MAX_RUBRIC_CHARS = 500;
 
@@ -262,6 +270,72 @@ async function checkWithGemini(apiKey, messages, deadline) {
   return null;
 }
 
+
+/* ---------------- transcription (mode: 'transcribe') ----------------
+   Client records with MediaRecorder and POSTs base64 audio; Gemini
+   transcribes it (English only). Audio is never logged or stored. */
+function validateAudioInput(input) {
+  const mimeType = String((input && input.mimeType) || '').split(';')[0].trim().toLowerCase();
+  if (!ALLOWED_AUDIO_MIME.has(mimeType)) return { error: 'invalid_audio' };
+  let audioBase64 = String((input && input.audioBase64) || '').replace(/\s+/g, '');
+  if (!audioBase64) return { error: 'invalid_audio' };
+  if (audioBase64.length > MAX_AUDIO_BASE64_CHARS) return { error: 'audio_too_large' };
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(audioBase64) || audioBase64.length % 4 === 1) {
+    return { error: 'invalid_audio' };
+  }
+  return { mimeType, audioBase64 };
+}
+
+async function callGeminiTranscribe(apiKey, model, audioBase64, mimeType, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify({
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: 'Transcribe this English speech exactly as spoken by a Class Four student. ' +
+                      'Return ONLY the transcript words, in English, with simple punctuation. ' +
+                      'Do not translate, correct, explain or add anything. ' +
+                      'If there is no clear speech, return exactly: NO_SPEECH' },
+              { inlineData: { mimeType, data: audioBase64 } },
+            ],
+          }],
+          generationConfig: { temperature: 0, maxOutputTokens: 800 },
+        }),
+        signal: controller.signal,
+      }
+    );
+    if (res.status !== 200) return null;
+    const data = await res.json().catch(() => null);
+    const parts = (((((data || {}).candidates || [])[0] || {}).content || {}).parts) || [];
+    const raw = parts.map((p) => p.text || '').join('').trim();
+    if (!raw) return null;
+    if (/^NO_SPEECH\.?$/i.test(raw)) return '';
+    return cleanText(raw, MAX_ANSWER_CHARS);
+  } catch {
+    return null; // timeout / network — caller tries next model
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function transcribeWithGemini(apiKey, audioBase64, mimeType, deadline) {
+  for (const model of GEMINI_MODELS) {
+    const left = deadline - Date.now();
+    if (left < 2000) break;
+    const transcript = await callGeminiTranscribe(
+      apiKey, model, audioBase64, mimeType, Math.min(GEMINI_TIMEOUT_MS, left));
+    if (transcript !== null) return transcript;
+  }
+  return null;
+}
+
 /* Try each model in turn; a model "fails" on HTTP error, timeout,
    empty content, or JSON the guard rejects. Returns parsed result
    or null (caller serves the resting fallback). */
@@ -336,6 +410,30 @@ export default async function handler(req, res) {
   const resting = () => res.status(200).json({ ok: false, fallback: FALLBACK });
 
   const input = await readBody(req);
+
+  if (input && input.mode === 'transcribe') {
+    const audio = validateAudioInput(input);
+    if (audio.error === 'audio_too_large') {
+      return res.status(413).json({ ok: false, error: 'audio_too_large', fallback: TRANSCRIBE_FALLBACK });
+    }
+    if (audio.error) {
+      return res.status(400).json({ ok: false, error: 'invalid_audio', fallback: TRANSCRIBE_FALLBACK });
+    }
+    if (rateLimited(clientIp(req))) {
+      return res.status(429).json({ ok: false, error: 'rate_limited', fallback: TRANSCRIBE_FALLBACK });
+    }
+    const geminiKey = process.env.GEMINI_API_KEY || '';
+    if (!geminiKey) {
+      return res.status(200).json({ ok: false, fallback: TRANSCRIBE_FALLBACK });
+    }
+    const transcript = await transcribeWithGemini(
+      geminiKey, audio.audioBase64, audio.mimeType, Date.now() + AI_TOTAL_MS);
+    if (transcript === null) {
+      return res.status(200).json({ ok: false, fallback: TRANSCRIBE_FALLBACK });
+    }
+    return res.status(200).json({ ok: true, transcript });
+  }
+
   const moduleKey = normaliseModule(input.module);
   if (!moduleKey) {
     return res.status(400).json({ ok: false, error: 'invalid_module' });
@@ -378,4 +476,4 @@ export default async function handler(req, res) {
 }
 
 /* Exported for local unit tests only; harmless in production. */
-export const __test = { RUBRICS, normaliseModule, parseAiResult, buildSystemPrompt, FALLBACK, MODEL_CHAIN, GEMINI_MODELS, checkWithGemini, checkWithChain };
+export const __test = { RUBRICS, normaliseModule, parseAiResult, buildSystemPrompt, FALLBACK, MODEL_CHAIN, GEMINI_MODELS, checkWithGemini, checkWithChain, validateAudioInput, callGeminiTranscribe, transcribeWithGemini, ALLOWED_AUDIO_MIME, MAX_AUDIO_BASE64_CHARS, TRANSCRIBE_FALLBACK };
