@@ -1,1 +1,1 @@
-{"functions":{"api/analyst.js":{"maxDuration":60},"api/nowshin.js":{"maxDuration":60}}}
+{"functions":{"api/analyst.js":{"maxDuration":60},"api/nowshin.js":{"maxDuration":60},"api/zayan-check.js":{"maxDuration":30}}}
